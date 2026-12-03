@@ -12,11 +12,12 @@ heron = "heron.cli:main"
 
 [project.optional-dependencies]  # extras, for users of the package
 api = ["fastapi", "uvicorn"]
-ai = ["google-genai", "httpx", "pydantic"]
+ai = ["google-genai", "httpx", "pydantic", "bm25s", "ollama"]
 
 [dependency-groups]  # developer tools: never published; `uv sync` installs them
 dev = [
   "fastapi", "uvicorn", "httpx", "google-genai",
+  "bm25s", "ollama",  # the [ai] extra, for mypy and tests
   "ruff", "mypy", "pre-commit", "sphinx", "sphinx-rtd-theme",
   "pytest", "pytest-cov", "diff-cover", "hypothesis",
 ]

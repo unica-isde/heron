@@ -9,8 +9,7 @@ from heron.ai.classify import (
     build_prompt,
     generate_assessment,
 )
-from heron.ai.gemini import LLMResponseError
-from heron.ai.llm import MockLLMClient
+from heron.ai.llm import LLMResponseError, MockLLMClient
 from heron.models import ParsedEmail
 
 VALID = json.dumps(

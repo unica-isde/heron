@@ -4,30 +4,27 @@ The SDK builds the HTTP request, sends it, retries transient errors and parses t
 reply into typed objects; this module only translates between heron and the SDK.
 """
 
+import uuid
 from typing import Any
 
 import httpx
 from google import genai
 from google.genai import errors, types
 
+from heron.ai.llm import (
+    AssistantTurn,
+    LLMResponseError,
+    LLMTransportError,
+    Message,
+    ToolCall,
+    ToolSpec,
+)
 from heron.config import Settings
 
 # Off unless asked: retry 408, 429 and 5xx up to 4 times, with exponential backoff + jitter
 RETRY = types.HttpRetryOptions(attempts=5, initial_delay=1.0, max_delay=30.0)
 # finish reasons that mean "the provider withheld the answer"
 _BLOCKED = frozenset({"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION"})
-
-
-class LLMTransportError(RuntimeError):
-    """The provider refused the request, or could not answer even after the retries."""
-
-
-class LLMResponseError(RuntimeError):
-    """The model answered, but the answer cannot be used: retrying will not help."""
-
-    def __init__(self, reason: str, message: str) -> None:
-        super().__init__(message)
-        self.reason = reason  # MAX_TOKENS, SAFETY, ... or BLOCKED for a blocked prompt
 
 
 def check_finish(response: types.GenerateContentResponse) -> None:
@@ -46,7 +43,7 @@ def check_finish(response: types.GenerateContentResponse) -> None:
 
 
 class GeminiClient:
-    """An LLMClient for the Gemini API, through the google-genai SDK."""
+    """An LLMClient (and ChatClient) for the Gemini API, through the google-genai SDK."""
 
     def __init__(
         self,
@@ -110,3 +107,37 @@ class GeminiClient:
     def complete(self, *, system: str, user: str, json_schema: dict[str, Any] | None = None) -> str:
         response = self._generate(user, self._config(system, json_schema))
         return response.text or ""  # .text skips the thought summaries
+
+    def chat(self, *, system: str, messages: list[Message], tools: list[ToolSpec]) -> AssistantTurn:
+        """One turn with function calling; the model's parts come back unchanged.
+
+        Gemini 3 attaches thought signatures to the parts of a turn and needs them back,
+        so the agent appends ``raw_content`` (the API's JSON form) to the history as it is.
+        """
+        config = self._config(system)
+        if tools:
+            declarations = [
+                types.FunctionDeclaration(
+                    name=t.name, description=t.description, parameters_json_schema=t.parameters
+                )
+                for t in tools
+            ]
+            config.tools = [types.Tool(function_declarations=declarations)]
+            # heron runs the tools itself (the agent loop), never the SDK
+            config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)
+        history = [types.Content.model_validate(m) for m in messages]  # dicts -> SDK types
+        response = self._generate(history, config)
+        content = response.candidates[0].content if response.candidates else None
+        parts = (content.parts if content else None) or []
+        calls = tuple(
+            ToolCall(
+                id=p.function_call.id or f"call_{uuid.uuid4().hex[:12]}",  # older models
+                name=p.function_call.name or "",
+                arguments=dict(p.function_call.args or {}),
+            )
+            for p in parts
+            if p.function_call is not None
+        )
+        text = "".join(p.text for p in parts if p.text and not p.thought)
+        raw = [p.model_dump(mode="json", by_alias=True, exclude_none=True) for p in parts]
+        return AssistantTurn(text=text, tool_calls=calls, raw_content=raw)

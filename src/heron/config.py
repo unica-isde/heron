@@ -20,3 +20,12 @@ class Settings(BaseSettings):
     thinking_level: Literal["minimal", "low", "medium", "high"] | None = "low"
     # a secret, with its own name: SecretStr hides the value in repr() and in logs
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
+    # the model behind the AI features: Gemini, or a local model through Ollama (no key)
+    llm_provider: Literal["gemini", "ollama"] = "gemini"
+    ollama_host: str = "http://localhost:11434"
+    ollama_model: str = "llama3.2"
+    ollama_timeout: float = 120.0  # seconds: local models are slow
+    # retrieval for heron ask: BM25 (offline) or embeddings from a local Ollama model
+    retriever: Literal["bm25", "embeddings"] = "bm25"
+    ollama_embedding_model: str = "nomic-embed-text"
+    min_similarity: float = 0.65  # embeddings: a less similar chunk is not context

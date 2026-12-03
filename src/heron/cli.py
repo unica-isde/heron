@@ -1,8 +1,10 @@
 """Command-line interface: ``python -m heron <path>``.
 
 ``--assess`` adds an LLM second opinion per email (Module 8). It degrades gracefully:
-without ``GEMINI_API_KEY`` or the ``[ai]`` extra it warns and shows the heuristic
-verdicts only, and a failed model call never hides the heuristic result.
+without ``GEMINI_API_KEY`` (when the provider is Gemini) or the ``[ai]`` extra it warns and
+shows the heuristic verdicts only, and a failed model call never hides the heuristic result.
+
+``heron ask "<question>"`` answers from the playbooks in ``docs/playbooks/`` (Module 8).
 """
 
 import argparse
@@ -13,15 +15,20 @@ import uuid
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
+from heron.ai.llm import LLMClient
 from heron.config import Settings
 from heron.logs import configure_logging, request_id
 from heron.models import ParsedEmail, TriageResult, Verdict
 from heron.parser import parse_eml
 from heron.scorer import triage
 from heron.storage import VerdictStore
+
+if TYPE_CHECKING:  # only for the type checker: the [ai] extra may not be installed
+    from heron.ai.rag import Chunk, Retriever
 
 logger = logging.getLogger("heron")
 
@@ -52,18 +59,35 @@ def check_mail(path: Path) -> list[TriageResult]:
     return [triage(email) for email in read_mail(path)]
 
 
+def llm_client(settings: Settings) -> LLMClient:
+    """The configured model: Gemini (the default) or a local model through Ollama."""
+    if settings.llm_provider == "ollama":
+        from heron.ai.ollama import OllamaClient  # the [ai] extra
+
+        return OllamaClient.from_settings(settings)
+    from heron.ai.gemini import GeminiClient  # the [ai] extra
+
+    return GeminiClient.from_settings(settings)
+
+
+def missing_key(settings: Settings) -> bool:
+    """Gemini needs a key; a local Ollama server does not."""
+    return settings.llm_provider == "gemini" and settings.gemini_api_key is None
+
+
 def assess(emails: list[ParsedEmail], settings: Settings) -> dict[str, dict[str, object]]:
     """LLM assessments by email id; empty, with a warning, when the AI layer is unavailable."""
-    if settings.gemini_api_key is None:
+    if missing_key(settings):
         print("warning: --assess needs GEMINI_API_KEY; heuristic verdicts only", file=sys.stderr)
         return {}
     try:
         from heron.ai.classify import AssessmentError, generate_assessment
-        from heron.ai.gemini import GeminiClient, LLMResponseError, LLMTransportError
-    except ImportError:  # the [ai] extra (google-genai, httpx, pydantic) is not installed
+        from heron.ai.llm import LLMResponseError, LLMTransportError
+
+        client = llm_client(settings)
+    except ImportError:  # the [ai] extra (google-genai, ollama, ...) is not installed
         print("warning: --assess needs the [ai] extra; heuristic verdicts only", file=sys.stderr)
         return {}
-    client = GeminiClient.from_settings(settings)
     out: dict[str, dict[str, object]] = {}
     for email in emails:
         try:
@@ -88,6 +112,36 @@ def report(results: list[TriageResult], assessments: dict[str, dict[str, object]
     )
 
 
+def playbook_retriever(chunks: "list[Chunk]", settings: Settings) -> "Retriever":
+    """BM25 (the default, offline) or embeddings from a local Ollama model."""
+    from heron.ai.rag import EmbeddingRetriever, KeywordRetriever  # the [ai] extra
+
+    if settings.retriever == "embeddings":
+        from heron.ai.ollama import OllamaClient
+
+        embedder = OllamaClient.from_settings(settings)
+        return EmbeddingRetriever(chunks, embedder, min_similarity=settings.min_similarity)
+    return KeywordRetriever(chunks)
+
+
+def ask(argv: list[str], settings: Settings) -> int:
+    """``heron ask "<question>"``: a RAG answer from the playbooks, with its sources."""
+    parser = argparse.ArgumentParser(prog="heron ask", description="Ask the SOC playbooks.")
+    parser.add_argument("question")
+    parser.add_argument("--docs", type=Path, default=Path("docs/playbooks"))
+    args = parser.parse_args(argv)
+    from heron.ai.rag import answer, load_markdown_chunks
+
+    if missing_key(settings):
+        print("error: heron ask needs GEMINI_API_KEY", file=sys.stderr)
+        return 2
+    retriever = playbook_retriever(load_markdown_chunks(args.docs), settings)
+    result = answer(args.question, retriever, llm_client(settings))
+    print(result.text)
+    print("sources:", ", ".join(result.sources) or "(none)")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the triage on the path given on the command line; return the exit code."""
     try:
@@ -95,6 +149,9 @@ def main(argv: list[str] | None = None) -> int:
     except ValidationError as exc:
         print(f"error: invalid configuration:\n{exc}", file=sys.stderr)
         return 2
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["ask"]:
+        return ask(argv[1:], settings)
     args = build_parser().parse_args(argv)
     configure_logging("DEBUG" if args.verbose else settings.log_level)
     request_id.set(uuid.uuid4().hex[:12])
