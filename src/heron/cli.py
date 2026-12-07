@@ -4,7 +4,8 @@
 without ``GEMINI_API_KEY`` (when the provider is Gemini) or the ``[ai]`` extra it warns and
 shows the heuristic verdicts only, and a failed model call never hides the heuristic result.
 
-``heron ask "<question>"`` answers from the playbooks in ``docs/playbooks/`` (Module 8).
+``heron ask "<question>"`` answers from the playbooks in ``docs/playbooks/``, and
+``heron investigate <file.eml>`` lets the agent investigate one message (Module 8).
 """
 
 import argparse
@@ -142,6 +143,35 @@ def ask(argv: list[str], settings: Settings) -> int:
     return 0
 
 
+def investigate(argv: list[str], settings: Settings) -> int:
+    """``heron investigate <file.eml>``: the agent investigates one message with its tools."""
+    parser = argparse.ArgumentParser(prog="heron investigate", description="Ask the agent.")
+    parser.add_argument("eml", type=Path)
+    parser.add_argument("--question", default="Is this email phishing? Name the evidence.")
+    parser.add_argument("--max-turns", type=int, default=6)
+    args = parser.parse_args(argv)
+    from heron.ai.agent import AgentError, make_default_tools, run_agent  # the [ai] extra
+    from heron.ai.gemini import GeminiClient
+
+    if settings.llm_provider != "gemini":  # the agent needs tool calls: only GeminiClient.chat()
+        print("error: heron investigate runs on Gemini only (HERON_LLM_PROVIDER)", file=sys.stderr)
+        return 2
+    if settings.gemini_api_key is None:
+        print("error: heron investigate needs GEMINI_API_KEY", file=sys.stderr)
+        return 2
+    if not args.eml.is_file():
+        print("error: no such file:", args.eml, file=sys.stderr)
+        return 2
+    [email] = read_mail(args.eml)
+    client = GeminiClient.from_settings(settings)
+    try:
+        print(run_agent(args.question, make_default_tools(email), client, args.max_turns))
+    except AgentError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the triage on the path given on the command line; return the exit code."""
     try:
@@ -152,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["ask"]:
         return ask(argv[1:], settings)
+    if argv[:1] == ["investigate"]:
+        return investigate(argv[1:], settings)
     args = build_parser().parse_args(argv)
     configure_logging("DEBUG" if args.verbose else settings.log_level)
     request_id.set(uuid.uuid4().hex[:12])
